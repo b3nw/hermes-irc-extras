@@ -325,8 +325,27 @@ class TestIRCAllowInvalidSSLConfigSurfacePlugin:
 class TestIRCTCPKeepalivePatch:
     """Verify TCP keepalive is configured on the IRC transport socket on connect."""
 
+    _ENV_KEYS = (
+        "IRC_SERVER",
+        "IRC_PORT",
+        "IRC_NICKNAME",
+        "IRC_CHANNEL",
+        "IRC_USE_TLS",
+        "IRC_ALLOW_INVALID_SSL",
+        "IRC_ENABLE_CHANNEL_LOGGING",
+        "IRC_CHANNEL_LOG_DB_PATH",
+        "IRC_CHANNEL_LOG_RETENTION_DAYS",
+        "IRC_NICKSERV_PASSWORD",
+        "IRC_SERVER_PASSWORD",
+        "HERMES_HOME",
+    )
+
     @pytest.fixture(autouse=True)
-    def setup_patches(self, monkeypatch):
+    def setup_patches(self, monkeypatch, tmp_path):
+        for key in self._ENV_KEYS:
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profile"))
+
         patches_mod._patched = False
         register()
         patches_mod._apply_irc_patches()
@@ -388,6 +407,8 @@ class TestIRCTCPKeepalivePatch:
         expected = [call(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)]
         if hasattr(socket, "TCP_KEEPIDLE"):
             expected.append(call(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60))
+        elif hasattr(socket, "TCP_KEEPALIVE"):
+            expected.append(call(socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 60))
         if hasattr(socket, "TCP_KEEPINTVL"):
             expected.append(call(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10))
         if hasattr(socket, "TCP_KEEPCNT"):
@@ -412,7 +433,7 @@ class TestIRCTCPKeepalivePatch:
 
     @pytest.mark.asyncio
     async def test_connect_succeeds_when_setsockopt_raises_oserror(self, monkeypatch, caplog):
-        """All setsockopt failures are isolated; the connection still succeeds."""
+        """SO_KEEPALIVE failure skips tuning; connection still succeeds."""
         mock_sock = MagicMock()
         mock_sock.setsockopt.side_effect = OSError("operation not supported")
 
@@ -420,10 +441,61 @@ class TestIRCTCPKeepalivePatch:
             result = await self._connect_with_sock(monkeypatch, mock_sock)
 
         assert result is True
-        # Every option is attempted independently — none skipped after a failure.
-        assert mock_sock.setsockopt.call_count >= 1
+        # SO_KEEPALIVE failed, so tuning knobs are skipped (early return).
+        assert mock_sock.setsockopt.call_count == 1
         assert any(
             rec.levelno == logging.WARNING and "operation not supported" in rec.message
+            for rec in caplog.records
+        )
+
+    @pytest.mark.asyncio
+    async def test_tuning_continues_when_only_tuning_knob_fails(self, monkeypatch, caplog):
+        """A tuning knob failure must not skip later tuning knobs."""
+        call_log: list[tuple] = []
+
+        class _SelectiveFailSock:
+            def setsockopt(self, level, optname, value):
+                call_log.append((level, optname, value))
+                # Fail the first tuning knob (idle), not SO_KEEPALIVE.
+                is_idle = (
+                    hasattr(socket, "TCP_KEEPIDLE") and optname == socket.TCP_KEEPIDLE
+                ) or (
+                    hasattr(socket, "TCP_KEEPALIVE") and optname == socket.TCP_KEEPALIVE
+                )
+                if is_idle:
+                    raise OSError("ENOPROTOOPT")
+
+        mock_sock = _SelectiveFailSock()
+
+        with caplog.at_level(logging.WARNING, logger="hermes_irc_extras.patches"):
+            result = await self._connect_with_sock(monkeypatch, mock_sock)
+
+        assert result is True
+        assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in call_log
+        # Options after the failure must still have been attempted.
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            assert (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10) in call_log
+        if hasattr(socket, "TCP_KEEPCNT"):
+            assert (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3) in call_log
+
+    @pytest.mark.asyncio
+    async def test_no_idle_knob_logs_warning(self, monkeypatch, caplog):
+        """When neither TCP_KEEPIDLE nor TCP_KEEPALIVE exists, warn but continue."""
+        mock_sock = MagicMock()
+
+        monkeypatch.delattr(socket, "TCP_KEEPIDLE", raising=False)
+        monkeypatch.delattr(socket, "TCP_KEEPALIVE", raising=False)
+
+        with caplog.at_level(logging.WARNING, logger="hermes_irc_extras.patches"):
+            result = await self._connect_with_sock(monkeypatch, mock_sock)
+
+        assert result is True
+        # SO_KEEPALIVE must still be set.
+        assert call(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in (
+            mock_sock.setsockopt.call_args_list
+        )
+        assert any(
+            rec.levelno == logging.WARNING and "no TCP idle-timeout knob" in rec.message
             for rec in caplog.records
         )
 
@@ -461,7 +533,7 @@ class TestIRCTCPKeepalivePatch:
 
     @pytest.mark.asyncio
     async def test_failed_connect_does_not_touch_socket(self, monkeypatch, caplog):
-        """When connect() returns False, keepalive must not be configured."""
+        """When connect() returns False (open_connection raises), no keepalive."""
         keepalive_calls: list[Any] = []
         monkeypatch.setattr(
             patches_mod, "_enable_tcp_keepalive", lambda adapter: keepalive_calls.append(adapter)
@@ -504,36 +576,6 @@ class TestIRCTCPKeepalivePatch:
             assert call(socket.IPPROTO_TCP, real_keepidle, 60) not in calls
 
     @pytest.mark.asyncio
-    async def test_partial_oserror_still_applies_remaining_options(self, monkeypatch, caplog):
-        """One failing tuning knob must not skip the others."""
-        call_log: list[tuple] = []
-
-        class _SelectiveFailSock:
-            def setsockopt(self, level, optname, value):
-                call_log.append((level, optname, value))
-                if hasattr(socket, "TCP_KEEPIDLE") and optname == socket.TCP_KEEPIDLE:
-                    raise OSError("ENOPROTOOPT")
-
-        mock_sock = _SelectiveFailSock()
-
-        with caplog.at_level(logging.WARNING, logger="hermes_irc_extras.patches"):
-            result = await self._connect_with_sock(monkeypatch, mock_sock)
-
-        assert result is True
-        # SO_KEEPALIVE must have been attempted
-        assert (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in call_log
-        # Options after the failure must still have been attempted
-        if hasattr(socket, "TCP_KEEPINTVL"):
-            assert (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10) in call_log
-        if hasattr(socket, "TCP_KEEPCNT"):
-            assert (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3) in call_log
-        # The warning must name the failed option
-        assert any(
-            rec.levelno == logging.WARNING and "TCP_KEEPIDLE" in rec.message
-            for rec in caplog.records
-        )
-
-    @pytest.mark.asyncio
     async def test_non_oserror_in_get_extra_info_still_returns_true(self, monkeypatch, caplog):
         """A non-OSError from the transport must not break a live connection."""
 
@@ -550,14 +592,15 @@ class TestIRCTCPKeepalivePatch:
         monkeypatch.setattr(self.adapter_mod.asyncio, "open_connection", _fake_open)
 
         adapter = self._adapter()
-        with caplog.at_level(logging.WARNING, logger="hermes_irc_extras.patches"):
-            result = await adapter.connect()
-
-        conn.close()
-        if adapter._recv_task and not adapter._recv_task.done():
-            adapter._recv_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await adapter._recv_task
+        try:
+            with caplog.at_level(logging.WARNING, logger="hermes_irc_extras.patches"):
+                result = await adapter.connect()
+        finally:
+            conn.close()
+            if adapter._recv_task and not adapter._recv_task.done():
+                adapter._recv_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await adapter._recv_task
 
         assert result is True
         assert any(
@@ -568,7 +611,6 @@ class TestIRCTCPKeepalivePatch:
     @pytest.mark.asyncio
     async def test_keepalive_on_real_socket(self):
         """End-to-end: keepalive options land on a real loopback TCP socket."""
-        # Create a real socket pair via loopback TCP.
         server = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 0)
         port = server.sockets[0].getsockname()[1]
         reader, writer = await asyncio.open_connection("127.0.0.1", port)
@@ -577,15 +619,13 @@ class TestIRCTCPKeepalivePatch:
             sock = writer.get_extra_info("socket")
             assert sock is not None
 
-            # Build a minimal adapter stand-in with the real writer.
             adapter = types.SimpleNamespace(_writer=writer)
-
             patches_mod._enable_tcp_keepalive(adapter)
 
-            # SO_KEEPALIVE must be enabled.
-            assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) == 1
+            # SO_KEEPALIVE must be enabled. POSIX only guarantees non-zero;
+            # macOS/BSD returns the bitmask flag (e.g. 0x0008) rather than 1.
+            assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) != 0
 
-            # Idle timeout: TCP_KEEPIDLE on Linux, TCP_KEEPALIVE on macOS.
             if hasattr(socket, "TCP_KEEPIDLE"):
                 assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE) == 60
             elif hasattr(socket, "TCP_KEEPALIVE"):

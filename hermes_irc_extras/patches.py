@@ -396,7 +396,8 @@ def _enable_tcp_keepalive(adapter: Any) -> None:
     no failure here may ever break a live connection. Each socket option is
     applied in its own try/except so one unsupported knob does not skip the
     rest. macOS exposes TCP_KEEPALIVE instead of TCP_KEEPIDLE for the idle
-    timeout; both are tried.
+    timeout; the first available one is used. If SO_KEEPALIVE itself fails,
+    tuning knobs are pointless and are skipped.
     """
     try:
         writer = getattr(adapter, "_writer", None)
@@ -413,16 +414,20 @@ def _enable_tcp_keepalive(adapter: Any) -> None:
 
         applied: list[str] = []
 
-        def _try_setsockopt(level: int, optname: int, value: int, label: str) -> None:
+        def _try_setsockopt(level: int, optname: int, value: int, label: str) -> bool:
             try:
                 sock.setsockopt(level, optname, value)
                 applied.append(label)
-            except OSError as exc:
+                return True
+            except Exception as exc:
                 logger.warning(
                     "hermes-irc-extras: TCP keepalive %s failed: %s", label, exc
                 )
+                return False
 
-        _try_setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1, "SO_KEEPALIVE")
+        # SO_KEEPALIVE is the master switch — if it fails, tuning is pointless.
+        if not _try_setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1, "SO_KEEPALIVE"):
+            return
 
         # Idle timeout: Linux uses TCP_KEEPIDLE, macOS uses TCP_KEEPALIVE.
         if hasattr(socket, "TCP_KEEPIDLE"):

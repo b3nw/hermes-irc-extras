@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- Enabled TCP keepalive (`SO_KEEPALIVE`, `TCP_KEEPIDLE=60`, `TCP_KEEPINTVL=10`, `TCP_KEEPCNT=3`) on the IRC adapter's transport socket in `IRCAdapter.connect()` so silently dropped connections (e.g., from upstream servers, bouncers, or stateful firewalls without TCP FIN/RST) are detected and trigger automatic reconnection instead of stalling indefinitely.
+- Enabled TCP keepalive (`SO_KEEPALIVE`, `TCP_KEEPIDLE=60`/`TCP_KEEPALIVE=60`, `TCP_KEEPINTVL=10`, `TCP_KEEPCNT=3`) on the IRC adapter's transport socket in `IRCAdapter.connect()` so dead peers and stateful firewalls that drop connection state without TCP FIN/RST are detected in ~90s and trigger automatic reconnection instead of stalling indefinitely. Note: a hung bouncer process whose kernel still answers keepalive probes is not detected by this fix.
 
 ## [0.2.0] - 2026-09-20
 

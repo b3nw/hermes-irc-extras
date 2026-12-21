@@ -626,11 +626,8 @@ class TestIRCTCPKeepalivePatch:
     @pytest.mark.asyncio
     async def test_keepalive_on_real_socket(self):
         """End-to-end: keepalive options land on a real loopback TCP socket."""
-        server_writer: asyncio.StreamWriter | None = None
 
         async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
-            nonlocal server_writer
-            server_writer = writer
             try:
                 await reader.read(1)
             finally:

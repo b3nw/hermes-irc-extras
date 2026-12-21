@@ -452,15 +452,15 @@ class TestIRCTCPKeepalivePatch:
     async def test_tuning_continues_when_only_tuning_knob_fails(self, monkeypatch, caplog):
         """A tuning knob failure must not skip later tuning knobs."""
         call_log: list[tuple] = []
+        idle_label = "TCP_KEEPIDLE" if hasattr(socket, "TCP_KEEPIDLE") else "TCP_KEEPALIVE"
 
         class _SelectiveFailSock:
             def setsockopt(self, level, optname, value):
                 call_log.append((level, optname, value))
-                # Fail the first tuning knob (idle), not SO_KEEPALIVE.
-                is_idle = (
-                    hasattr(socket, "TCP_KEEPIDLE") and optname == socket.TCP_KEEPIDLE
-                ) or (
-                    hasattr(socket, "TCP_KEEPALIVE") and optname == socket.TCP_KEEPALIVE
+                # Fail the idle tuning knob (not SO_KEEPALIVE), matching level.
+                is_idle = level == socket.IPPROTO_TCP and (
+                    (hasattr(socket, "TCP_KEEPIDLE") and optname == socket.TCP_KEEPIDLE)
+                    or (hasattr(socket, "TCP_KEEPALIVE") and optname == socket.TCP_KEEPALIVE)
                 )
                 if is_idle:
                     raise OSError("ENOPROTOOPT")
@@ -477,6 +477,13 @@ class TestIRCTCPKeepalivePatch:
             assert (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10) in call_log
         if hasattr(socket, "TCP_KEEPCNT"):
             assert (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3) in call_log
+        # The warning must name the failed option.
+        assert any(
+            rec.levelno == logging.WARNING
+            and idle_label in rec.message
+            and "ENOPROTOOPT" in rec.message
+            for rec in caplog.records
+        )
 
     @pytest.mark.asyncio
     async def test_no_idle_knob_logs_warning(self, monkeypatch, caplog):
@@ -490,10 +497,14 @@ class TestIRCTCPKeepalivePatch:
             result = await self._connect_with_sock(monkeypatch, mock_sock)
 
         assert result is True
+        calls = mock_sock.setsockopt.call_args_list
         # SO_KEEPALIVE must still be set.
-        assert call(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in (
-            mock_sock.setsockopt.call_args_list
-        )
+        assert call(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1) in calls
+        # Tuning after the warning must still be applied.
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            assert call(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10) in calls
+        if hasattr(socket, "TCP_KEEPCNT"):
+            assert call(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3) in calls
         assert any(
             rec.levelno == logging.WARNING and "no TCP idle-timeout knob" in rec.message
             for rec in caplog.records
@@ -550,7 +561,11 @@ class TestIRCTCPKeepalivePatch:
 
         assert result is False
         assert keepalive_calls == []
-        assert not any("keepalive" in rec.message.lower() for rec in caplog.records)
+        # No keepalive-related logs from our logger specifically.
+        our_records = [
+            r for r in caplog.records if r.name == "hermes_irc_extras.patches"
+        ]
+        assert not any("keepalive" in r.message.lower() for r in our_records)
 
     @pytest.mark.asyncio
     async def test_macos_tcp_keepalive_fallback(self, monkeypatch, caplog):
@@ -611,11 +626,23 @@ class TestIRCTCPKeepalivePatch:
     @pytest.mark.asyncio
     async def test_keepalive_on_real_socket(self):
         """End-to-end: keepalive options land on a real loopback TCP socket."""
-        server = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 0)
-        port = server.sockets[0].getsockname()[1]
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        server_writer: asyncio.StreamWriter | None = None
 
+        async def _handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            nonlocal server_writer
+            server_writer = writer
+            try:
+                await reader.read(1)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(_handle_client, "127.0.0.1", 0)
+        writer: asyncio.StreamWriter | None = None
         try:
+            port = server.sockets[0].getsockname()[1]
+            _reader, writer = await asyncio.open_connection("127.0.0.1", port)
+
             sock = writer.get_extra_info("socket")
             assert sock is not None
 
@@ -636,7 +663,8 @@ class TestIRCTCPKeepalivePatch:
             if hasattr(socket, "TCP_KEEPCNT"):
                 assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT) == 3
         finally:
-            writer.close()
-            await writer.wait_closed()
+            if writer is not None:
+                writer.close()
+                await writer.wait_closed()
             server.close()
             await server.wait_closed()

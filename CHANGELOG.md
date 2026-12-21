@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Enabled TCP keepalive (`SO_KEEPALIVE`, `TCP_KEEPIDLE=60`, `TCP_KEEPINTVL=10`, `TCP_KEEPCNT=3`) on the IRC adapter's transport socket in `IRCAdapter.connect()` so silently dropped connections (e.g., from upstream servers, bouncers, or stateful firewalls without TCP FIN/RST) are detected and trigger automatic reconnection instead of stalling indefinitely.
+
 ## [0.2.0] - 2026-09-20
 
 ### Added

@@ -182,10 +182,26 @@ def _apply_irc_patches() -> None:
     except Exception:
         pass
 
+    try:
+        from gateway.platform_registry import platform_registry
+        entry = getattr(platform_registry, "_entries", {}).get("irc")
+        if not entry and hasattr(platform_registry, "current_scope_key"):
+            entries, _ = platform_registry._scope_maps(platform_registry.current_scope_key())
+            entry = entries.get("irc")
+        if entry and getattr(entry, "adapter_factory", None):
+            mod_name = getattr(entry.adapter_factory, "__module__", "")
+            if mod_name and mod_name in sys.modules and sys.modules[mod_name] not in target_mods:
+                target_mods.append(sys.modules[mod_name])
+    except Exception:
+        pass
+
     for mod in list(sys.modules.values()):
         name = getattr(mod, "__name__", "")
         if name and (
-            name.endswith("irc_platform.adapter") or name.endswith("platforms.irc.adapter")
+            name.endswith("irc_platform.adapter")
+            or name.endswith("platforms.irc.adapter")
+            or "platforms__irc" in name
+            or (name.endswith(".adapter") and "irc" in name)
         ):
             if mod not in target_mods:
                 target_mods.append(mod)

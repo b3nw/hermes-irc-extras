@@ -7,6 +7,7 @@ import contextlib
 import logging
 import socket
 import ssl
+import sys
 import types
 from typing import Any
 from unittest.mock import MagicMock, call
@@ -633,6 +634,21 @@ class TestIRCTCPKeepalivePatch:
             rec.levelno == logging.WARNING and "unexpected error" in rec.message.lower()
             for rec in caplog.records
         )
+
+    def test_apply_patches_discovers_hermes_plugins_namespace(self, monkeypatch):
+        """Ensure adapter loaded under hermes_plugins.platforms__irc.adapter is patched."""
+        fake_adapter = types.SimpleNamespace(
+            __name__="hermes_plugins.platforms__irc.adapter",
+            IRCAdapter=type(
+                "IRCAdapter",
+                (),
+                {"__init__": lambda self, *a, **k: None, "connect": lambda self, *a, **k: True},
+            ),
+        )
+        monkeypatch.setitem(sys.modules, "hermes_plugins.platforms__irc.adapter", fake_adapter)
+        patches_mod._patched = False
+        patches_mod._apply_irc_patches()
+        assert getattr(fake_adapter.IRCAdapter.connect, patches_mod._WRAPPED_ATTR, False) is True
 
     @pytest.mark.asyncio
     async def test_keepalive_on_real_socket(self):

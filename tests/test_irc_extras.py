@@ -200,9 +200,13 @@ class TestIRCAllowInvalidSSLStandalonePlugin:
         monkeypatch.setenv("IRC_ALLOW_INVALID_SSL", "true")
 
         # Keep the identity lock out of the picture (it touches real state).
-        import gateway.status
-        monkeypatch.setattr(gateway.status, "acquire_scoped_lock", lambda *a, **kw: (True, None))
-        monkeypatch.setattr(gateway.status, "release_scoped_lock", lambda *a, **kw: None)
+        # Stub at the adapter level — stable across hermes-agent versions.
+        monkeypatch.setattr(
+            self.adapter_mod.IRCAdapter, "_acquire_platform_lock", lambda self, *a, **kw: True
+        )
+        monkeypatch.setattr(
+            self.adapter_mod.IRCAdapter, "_release_platform_lock", lambda self: None
+        )
 
         captured = {}
 
@@ -223,9 +227,12 @@ class TestIRCAllowInvalidSSLStandalonePlugin:
 
     @pytest.mark.asyncio
     async def test_connect_verifies_by_default(self, monkeypatch):
-        import gateway.status
-        monkeypatch.setattr(gateway.status, "acquire_scoped_lock", lambda *a, **kw: (True, None))
-        monkeypatch.setattr(gateway.status, "release_scoped_lock", lambda *a, **kw: None)
+        monkeypatch.setattr(
+            self.adapter_mod.IRCAdapter, "_acquire_platform_lock", lambda self, *a, **kw: True
+        )
+        monkeypatch.setattr(
+            self.adapter_mod.IRCAdapter, "_release_platform_lock", lambda self: None
+        )
 
         captured = {}
 
@@ -350,11 +357,15 @@ class TestIRCTCPKeepalivePatch:
         register()
         patches_mod._apply_irc_patches()
 
-        import gateway.status
         import plugins.platforms.irc.adapter as adapter_mod
 
-        monkeypatch.setattr(gateway.status, "acquire_scoped_lock", lambda *a, **kw: (True, None))
-        monkeypatch.setattr(gateway.status, "release_scoped_lock", lambda *a, **kw: None)
+        # Stub platform locks at the adapter level — stable across hermes-agent versions.
+        monkeypatch.setattr(
+            adapter_mod.IRCAdapter, "_acquire_platform_lock", lambda self, *a, **kw: True
+        )
+        monkeypatch.setattr(
+            adapter_mod.IRCAdapter, "_release_platform_lock", lambda self: None
+        )
         self.adapter_mod = adapter_mod
 
     def _adapter(self):

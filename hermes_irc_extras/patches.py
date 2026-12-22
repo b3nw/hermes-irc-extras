@@ -1,8 +1,10 @@
 """Monkeypatches injecting the IRC extras into the core IRC adapter.
 
-Two features live here:
+Features patched here:
 
 * SSL verification bypass (``IRC_ALLOW_INVALID_SSL``).
+* TCP keepalive on the IRC transport socket (``IRCAdapter.connect``) so
+  silently dropped sessions are detected and trigger reconnection.
 * Opt-in passive channel logging (``IRC_ENABLE_CHANNEL_LOGGING``), which taps
   ``IRCAdapter._handle_line`` *ahead* of the adapter's own addressing and
   authorization gates. Every PRIVMSG is written to SQLite; the original method
@@ -14,8 +16,10 @@ Two features live here:
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
+import socket
 import ssl
 import sys
 import time
@@ -316,10 +320,11 @@ def _patch_adapter_module(adapter_mod: Any) -> None:
             adapter_mod.IRCAdapter.__init__ = _wrapped_init
 
         _patch_handle_line(adapter_mod)
+        _patch_connect(adapter_mod)
     else:
         logger.warning("hermes-irc-extras: skipping IRCAdapter.__init__ patch — class not found")
 
-    # 5. Wrap _env_enablement to inject allow_invalid_ssl into the registry seed
+    # 6. Wrap _env_enablement to inject allow_invalid_ssl into the registry seed
     if hasattr(adapter_mod, "_env_enablement"):
         _orig_env_enablement = adapter_mod._env_enablement
 
@@ -336,7 +341,7 @@ def _patch_adapter_module(adapter_mod: Any) -> None:
     else:
         logger.warning("hermes-irc-extras: skipping _env_enablement patch — function not found")
 
-    # 6. Wrap interactive_setup to prompt during `hermes gateway setup`
+    # 7. Wrap interactive_setup to prompt during `hermes gateway setup`
     if not hasattr(adapter_mod, "interactive_setup"):
         logger.warning("hermes-irc-extras: skipping interactive_setup patch — function not found")
         return
@@ -373,6 +378,120 @@ def _patch_adapter_module(adapter_mod: Any) -> None:
             logger.debug("hermes-irc-extras: interactive setup prompt failed", exc_info=True)
 
     adapter_mod.interactive_setup = _wrapped_setup
+
+
+# ---------------------------------------------------------------------------
+# TCP keepalive on the IRC transport socket
+# ---------------------------------------------------------------------------
+
+_TCP_KEEPIDLE = 60
+_TCP_KEEPINTVL = 10
+_TCP_KEEPCNT = 3
+
+
+def _enable_tcp_keepalive(adapter: Any) -> None:
+    """Configure TCP keepalive on the adapter's underlying transport socket.
+
+    Defensive by design: this runs after connect() has already succeeded, so
+    no failure here may ever break a live connection. Each socket option is
+    applied in its own try/except so one unsupported knob does not skip the
+    rest. macOS exposes TCP_KEEPALIVE instead of TCP_KEEPIDLE for the idle
+    timeout; the first available one is used. If SO_KEEPALIVE itself fails,
+    tuning knobs are pointless and are skipped.
+    """
+    try:
+        writer = getattr(adapter, "_writer", None)
+        sock = (
+            writer.get_extra_info("socket")
+            if writer is not None and hasattr(writer, "get_extra_info")
+            else None
+        )
+        if sock is None:
+            logger.warning(
+                "hermes-irc-extras: could not enable TCP keepalive — transport socket unavailable"
+            )
+            return
+
+        applied: list[str] = []
+
+        def _try_setsockopt(level: int, optname: int, value: int, label: str) -> bool:
+            try:
+                sock.setsockopt(level, optname, value)
+                applied.append(label)
+                return True
+            except Exception as exc:
+                logger.warning(
+                    "hermes-irc-extras: TCP keepalive %s failed: %s", label, exc
+                )
+                return False
+
+        # SO_KEEPALIVE is the master switch — if it fails, tuning is pointless.
+        if not _try_setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1, "SO_KEEPALIVE"):
+            return
+
+        # Idle timeout: Linux uses TCP_KEEPIDLE, macOS uses TCP_KEEPALIVE.
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            _try_setsockopt(
+                socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, _TCP_KEEPIDLE, "TCP_KEEPIDLE"
+            )
+        elif hasattr(socket, "TCP_KEEPALIVE"):
+            _try_setsockopt(
+                socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, _TCP_KEEPIDLE, "TCP_KEEPALIVE"
+            )
+        else:
+            logger.warning(
+                "hermes-irc-extras: no TCP idle-timeout knob available on this platform; "
+                "keepalive idle timer stays at OS default (~2h)"
+            )
+
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            _try_setsockopt(
+                socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, _TCP_KEEPINTVL, "TCP_KEEPINTVL"
+            )
+        if hasattr(socket, "TCP_KEEPCNT"):
+            _try_setsockopt(
+                socket.IPPROTO_TCP, socket.TCP_KEEPCNT, _TCP_KEEPCNT, "TCP_KEEPCNT"
+            )
+
+        if applied:
+            logger.debug(
+                "hermes-irc-extras: configured TCP keepalive on IRC socket (%s)",
+                ", ".join(applied),
+            )
+    except Exception:
+        logger.warning(
+            "hermes-irc-extras: unexpected error configuring TCP keepalive",
+            exc_info=True,
+        )
+
+
+def _patch_connect(adapter_mod: Any) -> None:
+    """Wrap ``IRCAdapter.connect`` to enable TCP keepalive after connecting."""
+    if not hasattr(adapter_mod, "IRCAdapter"):
+        logger.warning(
+            "hermes-irc-extras: skipping TCP keepalive patch — IRCAdapter class not found"
+        )
+        return
+
+    if not hasattr(adapter_mod.IRCAdapter, "connect"):
+        logger.warning(
+            "hermes-irc-extras: skipping TCP keepalive patch — IRCAdapter has no connect"
+        )
+        return
+
+    _orig_connect = adapter_mod.IRCAdapter.connect
+    if getattr(_orig_connect, _WRAPPED_ATTR, False):
+        return
+
+    @functools.wraps(_orig_connect)
+    async def _wrapped_connect(self, *args: Any, **kwargs: Any) -> Any:
+        result = await _orig_connect(self, *args, **kwargs)
+        if result is True:
+            _enable_tcp_keepalive(self)
+        return result
+
+    setattr(_wrapped_connect, _WRAPPED_ATTR, True)
+    adapter_mod.IRCAdapter.connect = _wrapped_connect
 
 
 # ---------------------------------------------------------------------------
